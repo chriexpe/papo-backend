@@ -122,6 +122,11 @@ type Peer struct {
 	cameraIntent bool
 	screenIntent bool
 
+	// publishEpoch muda cada vez que um kind publicado para ou volta: um
+	// anúncio de republicação armado numa época anterior não vale mais (ver
+	// republish.go).
+	publishEpoch map[string]uint64
+
 	audioSet []string // top-K de áudio atual (p/ detecção de mudança)
 
 	// routesRevision numera os snapshots de voice_audio_routes e
@@ -149,6 +154,7 @@ func newPeer(m *Manager, room *Room, userID, clientID string) *Peer {
 		pendingVideoSubs: make(map[string]pendingVideoSubscription),
 		midRole:          make(map[string]trackRole),
 		activeMidRole:    make(map[string]trackRole),
+		publishEpoch:     make(map[string]uint64),
 		renegQueue:       make(chan func() error, 64),
 		renegStop:        make(chan struct{}),
 	}
@@ -367,6 +373,10 @@ func (p *Peer) handleOffer(
 	screenAudioStopped := hasRole(previousActive, roleScreenAudio) &&
 		!hasRole(activeRoles, roleScreenAudio)
 
+	// Voltar num mid conhecido mantém o receiver do pion e não dispara OnTrack:
+	// a volta é anunciada pelo RTP novo (ver republish.go).
+	restarted := restartedKinds(previousRoles, previousActive, activeRoles)
+
 	p.mu.Unlock()
 
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
@@ -388,6 +398,21 @@ func (p *Peer) handleOffer(
 		if err != nil {
 			return err
 		}
+	}
+
+	for kind, stopped := range map[string]bool{
+		"video":        cameraStopped,
+		"screen":       screenStopped,
+		"screen_audio": screenAudioStopped,
+	} {
+		if stopped {
+			p.bumpPublishEpoch(kind)
+			p.drainStopped(kind)
+		}
+	}
+	for _, kind := range restarted {
+		p.bumpPublishEpoch(kind)
+		p.armRepublish(kind)
 	}
 
 	if cameraStopped {
