@@ -270,6 +270,9 @@ func RegisterRoleRoutes(e *echo.Echo, cfg *config.Config) {
 	e.DELETE("/roles/:role_id", func(c echo.Context) error {
 		return DeleteRoleHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware, middleware.RequireManageRoles())
+	e.PUT("/roles/:role_id/change_position", func(c echo.Context) error {
+		return ChangeRolePositionHandler(cfg.BaseURL, c)
+	}, middleware.JWTMiddleware, middleware.RequireManageRoles())
 	e.POST("/users/:user_id/roles", func(c echo.Context) error {
 		return AssignUserRoleHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware, middleware.RequireManageRoles())

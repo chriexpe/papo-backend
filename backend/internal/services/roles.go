@@ -8,6 +8,8 @@ import (
 
 	"papo/internal/models"
 	"papo/internal/storage"
+
+	"github.com/google/uuid"
 )
 
 // ErrRoleNameTaken indica que o nome da role já existe.
@@ -15,6 +17,10 @@ var ErrRoleNameTaken = errors.New("nome da role já existe")
 
 // ErrUserRoleNotFound indica que o usuário não possui a role atribuída.
 var ErrUserRoleNotFound = errors.New("role não atribuída ao usuário")
+
+// ErrRolePositionConflict indica que a role não está mais na old_position
+// informada (outra mudança de posição chegou antes).
+var ErrRolePositionConflict = errors.New("posição da role desatualizada")
 
 // maxRoleNameLength é o tamanho máximo do nome de uma role (32 caracteres, README).
 const maxRoleNameLength = 32
@@ -32,7 +38,7 @@ func ListRoles(ctx context.Context) ([]models.Role, error) {
 // quando a cor não é um hexadecimal #RRGGBB e ErrRoleNameTaken quando o nome
 // já está em uso.
 func CreateRole(ctx context.Context, actorID, name string, color *string, permissions models.RolePermissions) (models.Role, error) {
-	role, _, err := CreateRoleWithMembers(ctx, actorID, name, color, permissions, nil)
+	role, _, err := CreateRoleWithMembers(ctx, actorID, name, color, permissions, false, nil)
 	return role, err
 }
 
@@ -40,9 +46,11 @@ func CreateRole(ctx context.Context, actorID, name string, color *string, permis
 // atribui às pessoas de  (README: campo opcional  de
 // POST /roles). Retorna a role e os ids de quem a recebeu, para o handler
 // distribuir role_add a cada um. Sem  o comportamento é o de sempre.
+// showMembersSeparately é o campo show_members_separately (ausente: false).
+// A role nova fica na última posição.
 // Além dos erros de CreateRole, retorna ErrUserNotFound quando alguma pessoa
 // não existe; nesse caso a role não é criada.
-func CreateRoleWithMembers(ctx context.Context, actorID, name string, color *string, permissions models.RolePermissions,users []string) (models.Role, []string, error) {
+func CreateRoleWithMembers(ctx context.Context, actorID, name string, color *string, permissions models.RolePermissions, showMembersSeparately bool, users []string) (models.Role, []string, error) {
 	if name == "" || utf8.RuneCountInString(name) > maxRoleNameLength {
 		return models.Role{}, nil, ErrInvalidInput
 	}
@@ -51,7 +59,7 @@ func CreateRoleWithMembers(ctx context.Context, actorID, name string, color *str
 		return models.Role{}, nil, ErrInvalidInput
 	}
 
-	role, members, err := storage.CreateRoleWithMembers(ctx, name, color, permissions, users)
+	role, members, err := storage.CreateRoleWithMembers(ctx, name, color, permissions, showMembersSeparately, users)
 	switch {
 	case errors.Is(err, storage.ErrUniqueViolation):
 		return models.Role{}, nil, ErrRoleNameTaken
@@ -85,11 +93,12 @@ func CreateRoleWithMembers(ctx context.Context, actorID, name string, color *str
 }
 
 // UpdateRole atualiza o nome, a cor e as permissões de uma role
-// (README: PUT /roles/:role_id).
+// (README: PUT /roles/:role_id). showMembersSeparately nil (campo ausente)
+// mantém o valor gravado; a posição não muda aqui (ChangeRolePosition).
 // Retorna ErrRoleNotFound quando a role não existe, ErrInvalidInput quando o
 // nome está vazio ou acima de 32 caracteres ou quando a cor não é um
 // hexadecimal #RRGGBB e ErrRoleNameTaken quando o nome já está em uso.
-func UpdateRole(ctx context.Context, actorID, roleID, name string, color *string, permissions models.RolePermissions) (models.Role, error) {
+func UpdateRole(ctx context.Context, actorID, roleID, name string, color *string, permissions models.RolePermissions, showMembersSeparately *bool) (models.Role, error) {
 	if roleID == "" {
 		return models.Role{}, ErrRoleNotFound
 	}
@@ -102,10 +111,11 @@ func UpdateRole(ctx context.Context, actorID, roleID, name string, color *string
 		return models.Role{}, ErrInvalidInput
 	}
 
-	updated, err := storage.UpdateRole(ctx, roleID, models.Role{
-		Name:        name,
-		Color:       color,
-		Permissions: permissions,
+	updated, err := storage.UpdateRole(ctx, roleID, storage.RoleUpdate{
+		Name:                  name,
+		Color:                 color,
+		Permissions:           permissions,
+		ShowMembersSeparately: showMembersSeparately,
 	})
 	if errors.Is(err, storage.ErrUniqueViolation) {
 		return models.Role{}, ErrRoleNameTaken
@@ -152,6 +162,46 @@ func DeleteRole(ctx context.Context, actorID, roleID string) error {
 	})
 
 	return nil
+}
+
+// ChangeRolePosition move a role de oldPosition para newPosition
+// (README: PUT /roles/:role_id/change_position). A posição é só a ordem de
+// exibição das roles: não muda nenhuma permissão nem quem pode moderar quem.
+// Retorna ErrInvalidInput quando as posições são inválidas, ErrRoleNotFound
+// quando a role não existe e ErrRolePositionConflict quando a role não está
+// em oldPosition.
+func ChangeRolePosition(ctx context.Context, actorID, roleID string, oldPosition, newPosition int) (models.Role, error) {
+	if _, err := uuid.Parse(roleID); err != nil {
+		return models.Role{}, ErrRoleNotFound
+	}
+	if oldPosition < 1 || newPosition < 1 {
+		return models.Role{}, ErrInvalidInput
+	}
+
+	role, err := storage.ChangeRolePosition(ctx, roleID, oldPosition, newPosition)
+	switch {
+	case errors.Is(err, storage.ErrNotFound):
+		return models.Role{}, ErrRoleNotFound
+	case errors.Is(err, storage.ErrRolePositionConflict):
+		return models.Role{}, ErrRolePositionConflict
+	case errors.Is(err, storage.ErrInvalidRolePosition):
+		return models.Role{}, ErrInvalidInput
+	case err != nil:
+		return models.Role{}, err
+	}
+
+	RecordAudit(ctx, AuditEntry{
+		ActorID:    actorID,
+		Action:     ActionRoleMovePosition,
+		EntityType: EntityRole,
+		EntityID:   &role.ID,
+		Metadata: map[string]any{
+			"old_position": oldPosition,
+			"new_position": newPosition,
+		},
+	})
+
+	return role, nil
 }
 
 // AssignUserRole atribui uma role a um usuário (README: POST //:user_id/roles).

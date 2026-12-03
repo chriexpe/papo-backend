@@ -31,6 +31,7 @@ const (
 	EventTypeNewNotification     EventType = "new_notification"
 	EventTypeRoleAdd             EventType = "role_add"
 	EventTypeRoleRemove          EventType = "role_remove"
+	EventTypeRolesUpdate         EventType = "roles_update"
 	EventTypeDMUpdate            EventType = "dm_update"
 	EventTypeEmojiCreated        EventType = "emoji_created"
 	// Eventos de voz (canais type "voice" + SFU). Inbound: client → server.
@@ -342,6 +343,15 @@ type RoleRemoveOutbound struct {
 	Type   EventType `json:"type"`
 	UserID string    `json:"user_id"`
 	RoleID string    `json:"role_id"`
+}
+
+// RolesUpdateOutbound avisa que a lista de roles mudou: uma role foi criada,
+// editada, excluída ou mudou de posição. Não leva a role: o cliente lê a
+// lista de novo por GET /roles. É distribuído a todos os clientes conectados
+// (GET /roles não tem regra de visibilidade), só depois da mudança gravada.
+// Atribuições a usuários continuam em role_add e role_remove.
+type RolesUpdateOutbound struct {
+	Type EventType `json:"type"`
 }
 
 // EmojiCreatedOutbound é o evento de criação de emoji (POST /emojis),

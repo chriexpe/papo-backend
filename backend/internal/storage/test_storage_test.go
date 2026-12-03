@@ -1794,7 +1794,7 @@ func TestUpdateRole(t *testing.T) {
 	newName := "role_" + randHex(8)
 	newPerms := models.RolePermissions{ManageServer: true, PinMessage: true}
 
-	updated, err := UpdateRole(testCtx(), role.ID, models.Role{
+	updated, err := UpdateRole(testCtx(), role.ID, RoleUpdate{
 		Name:        newName,
 		Color:       strPtr("#00ff00"),
 		Permissions: newPerms,
@@ -1815,7 +1815,7 @@ func TestUpdateRole(t *testing.T) {
 		t.Errorf("esperava permissions %+v, obtive %+v", newPerms, updated.Permissions)
 	}
 
-	if _, err := UpdateRole(testCtx(), randUUID(), models.Role{}); !errors.Is(err, ErrNotFound) {
+	if _, err := UpdateRole(testCtx(), randUUID(), RoleUpdate{}); !errors.Is(err, ErrNotFound) {
 		t.Errorf("esperava ErrNotFound para id inexistente, obtive %v", err)
 	}
 }

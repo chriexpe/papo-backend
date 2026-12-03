@@ -33,11 +33,21 @@ func ListRolesHandler(baseURL string, c echo.Context) error {
 
 // createRoleRequest é o corpo de POST /roles. Users é opcional: são os
 // usuários que já nascem com a role; ausente, a role nasce sem ninguém.
+// ShowMembersSeparately ausente é false.
 type createRoleRequest struct {
-	Name        string                 `json:"name"`
-	Color       *string                `json:"color"`
-	Permissions models.RolePermissions `json:"permissions"`
-	Users      []string                `json:"users"`
+	Name                  string                 `json:"name"`
+	Color                 *string                `json:"color"`
+	Permissions           models.RolePermissions `json:"permissions"`
+	ShowMembersSeparately bool                   `json:"show_members_separately"`
+	Users                 []string               `json:"users"`
+}
+
+// broadcastRolesUpdate avisa os clientes conectados de que a lista de roles
+// mudou (roles_update). Só é chamada depois da mudança gravada.
+func broadcastRolesUpdate() {
+	websocket.GetHub().Broadcast(websocket.RolesUpdateOutbound{
+		Type: websocket.EventTypeRolesUpdate,
+	})
 }
 
 // CreateRoleHandler implementa POST /roles.
@@ -58,7 +68,7 @@ func CreateRoleHandler(baseURL string, c echo.Context) error {
 	}
 
 	role, members, err := services.CreateRoleWithMembers(c.Request().Context(), userID,
-		req.Name, req.Color, req.Permissions, req.Users)
+		req.Name, req.Color, req.Permissions, req.ShowMembersSeparately, req.Users)
 	switch {
 	case errors.Is(err, services.ErrInvalidInput):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
@@ -78,6 +88,10 @@ func CreateRoleHandler(baseURL string, c echo.Context) error {
 			"internal", "Erro interno", "falha ao criar a role")
 	}
 
+	// roles_update vai antes dos role_add, para o cliente já conhecer a
+	// role quando receber as atribuições dela.
+	broadcastRolesUpdate()
+
 	// Quem nasce com a role recebe o mesmo role_add de
 	// POST /users/:user_id/roles. Sem isso, os clientes conectados não
 	// saberiam dessas atribuições até reconectar.
@@ -92,10 +106,15 @@ func CreateRoleHandler(baseURL string, c echo.Context) error {
 	return c.JSON(http.StatusCreated, role)
 }
 
+// updateRoleRequest é o corpo de PUT /roles/:role_id. Name, Color e
+// Permissions substituem os atuais. ShowMembersSeparately é ponteiro para
+// distinguir o campo ausente (mantém o valor gravado, como pedem os clientes
+// que não o conhecem) de um false explícito.
 type updateRoleRequest struct {
-	Name        string                 `json:"name"`
-	Color       *string                `json:"color"`
-	Permissions models.RolePermissions `json:"permissions"`
+	Name                  string                 `json:"name"`
+	Color                 *string                `json:"color"`
+	Permissions           models.RolePermissions `json:"permissions"`
+	ShowMembersSeparately *bool                  `json:"show_members_separately"`
 }
 
 // UpdateRoleHandler implementa PUT /roles/:role_id.
@@ -121,7 +140,8 @@ func UpdateRoleHandler(baseURL string, c echo.Context) error {
 			"invalid-param", "Parâmetro inválido", "corpo da requisição inválido")
 	}
 
-	role, err := services.UpdateRole(c.Request().Context(), userID, roleID, req.Name, req.Color, req.Permissions)
+	role, err := services.UpdateRole(c.Request().Context(), userID, roleID,
+		req.Name, req.Color, req.Permissions, req.ShowMembersSeparately)
 	switch {
 	case errors.Is(err, services.ErrRoleNotFound):
 		return utils.SendProblem(c, baseURL, http.StatusNotFound,
@@ -140,6 +160,8 @@ func UpdateRoleHandler(baseURL string, c echo.Context) error {
 		return utils.SendProblem(c, baseURL, http.StatusInternalServerError,
 			"internal", "Erro interno", "falha ao atualizar a role")
 	}
+
+	broadcastRolesUpdate()
 
 	return c.JSON(http.StatusOK, role)
 }
@@ -173,7 +195,68 @@ func DeleteRoleHandler(baseURL string, c echo.Context) error {
 			"internal", "Erro interno", "falha ao excluir a role")
 	}
 
+	// As atribuições da role somem junto com ela (sem role_remove): quem
+	// relê GET /roles descarta as atribuições a roles que não existem mais.
+	broadcastRolesUpdate()
+
 	return c.NoContent(http.StatusNoContent)
+}
+
+// changeRolePositionRequest é o corpo de PUT /roles/:role_id/change_position:
+// a posição em que o cliente viu a role e a posição para onde ela vai.
+type changeRolePositionRequest struct {
+	OldPosition int `json:"old_position"`
+	NewPosition int `json:"new_position"`
+}
+
+// ChangeRolePositionHandler implementa PUT /roles/:role_id/change_position.
+// A posição é só a ordem de exibição das roles; não muda permissões.
+// Permissão: dono do servidor ou role `manage_roles`
+// (middleware RequireManageRoles).
+func ChangeRolePositionHandler(baseURL string, c echo.Context) error {
+	userID, ok := c.Get(middleware.UserIDContextKey).(string)
+	if !ok {
+		return utils.SendProblem(c, baseURL, http.StatusUnauthorized,
+			"unauthorized", "Token inválido ou expirado",
+			"token de autenticação ausente, inválido ou expirado")
+	}
+
+	roleID := c.Param("role_id")
+	if roleID == "" {
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", "role_id ausente")
+	}
+
+	var req changeRolePositionRequest
+	if err := c.Bind(&req); err != nil {
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", "corpo da requisição inválido")
+	}
+
+	role, err := services.ChangeRolePosition(c.Request().Context(), userID,
+		roleID, req.OldPosition, req.NewPosition)
+	switch {
+	case errors.Is(err, services.ErrInvalidInput):
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido",
+			"old_position e new_position devem ser posições válidas (1 até o número de roles)")
+	case errors.Is(err, services.ErrRoleNotFound):
+		return utils.SendProblem(c, baseURL, http.StatusNotFound,
+			"not-found", "Recurso não encontrado", "role não encontrada")
+	case errors.Is(err, services.ErrRolePositionConflict):
+		return utils.SendProblem(c, baseURL, http.StatusConflict,
+			"role-position-conflict", "Posição da role desatualizada",
+			"a posição atual da role não corresponde à old_position informada")
+	case err != nil:
+		utils.Errorf("request_id=%s falha ao mudar a posição da role: %v",
+			c.Request().Header.Get(echo.HeaderXRequestID), err)
+		return utils.SendProblem(c, baseURL, http.StatusInternalServerError,
+			"internal", "Erro interno", "falha ao mudar a posição da role")
+	}
+
+	broadcastRolesUpdate()
+
+	return c.JSON(http.StatusOK, role)
 }
 
 type assignUserRoleRequest struct {

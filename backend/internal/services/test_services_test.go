@@ -4855,7 +4855,7 @@ func TestUpdateRole(t *testing.T) {
 	newName := newRandomRoleName()
 	newColor := "#00FF00"
 	newPerms := models.RolePermissions{BanMembers: true, EveryoneMessage: true}
-	updated, err := UpdateRole(testCtx(), testActorID(), role.ID, newName, &newColor, newPerms)
+	updated, err := UpdateRole(testCtx(), testActorID(), role.ID, newName, &newColor, newPerms, nil)
 	if err != nil {
 		t.Fatalf("UpdateRole retornou erro: %v", err)
 	}
@@ -4904,7 +4904,7 @@ func TestUpdateRoleClearsColor(t *testing.T) {
 		t.Fatalf("falha ao criar role: %v", err)
 	}
 
-	if _, err := UpdateRole(testCtx(), testActorID(), role.ID, newRandomRoleName(), nil, models.RolePermissions{}); err != nil {
+	if _, err := UpdateRole(testCtx(), testActorID(), role.ID, newRandomRoleName(), nil, models.RolePermissions{}, nil); err != nil {
 		t.Fatalf("UpdateRole com color nula retornou erro: %v", err)
 	}
 
@@ -4918,7 +4918,7 @@ func TestUpdateRoleClearsColor(t *testing.T) {
 }
 
 func TestUpdateRoleEmptyID(t *testing.T) {
-	_, err := UpdateRole(testCtx(), testActorID(), "", newRandomRoleName(), nil, models.RolePermissions{})
+	_, err := UpdateRole(testCtx(), testActorID(), "", newRandomRoleName(), nil, models.RolePermissions{}, nil)
 	if !errors.Is(err, ErrRoleNotFound) {
 		t.Errorf("esperava ErrRoleNotFound para id vazio, obtive %v", err)
 	}
@@ -4949,7 +4949,7 @@ func TestUpdateRoleInvalidInput(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := UpdateRole(testCtx(), testActorID(), role.ID, tc.roleName, tc.color, models.RolePermissions{})
+			_, err := UpdateRole(testCtx(), testActorID(), role.ID, tc.roleName, tc.color, models.RolePermissions{}, nil)
 			if !errors.Is(err, ErrInvalidInput) {
 				t.Errorf("esperava ErrInvalidInput, obtive %v", err)
 			}
@@ -4958,7 +4958,7 @@ func TestUpdateRoleInvalidInput(t *testing.T) {
 }
 
 func TestUpdateRoleNonexistent(t *testing.T) {
-	_, err := UpdateRole(testCtx(), testActorID(), randUUID(), newRandomRoleName(), nil, models.RolePermissions{})
+	_, err := UpdateRole(testCtx(), testActorID(), randUUID(), newRandomRoleName(), nil, models.RolePermissions{}, nil)
 	if !errors.Is(err, ErrRoleNotFound) {
 		t.Errorf("esperava ErrRoleNotFound para id inexistente, obtive %v", err)
 	}
@@ -4979,7 +4979,7 @@ func TestUpdateRoleNameTaken(t *testing.T) {
 		t.Fatalf("falha ao criar segunda role: %v", err)
 	}
 
-	_, err = UpdateRole(testCtx(), testActorID(), role.ID, takenName, nil, models.RolePermissions{})
+	_, err = UpdateRole(testCtx(), testActorID(), role.ID, takenName, nil, models.RolePermissions{}, nil)
 	if !errors.Is(err, ErrRoleNameTaken) {
 		t.Errorf("esperava ErrRoleNameTaken, obtive %v", err)
 	}
