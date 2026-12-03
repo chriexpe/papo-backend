@@ -259,6 +259,8 @@ func TestCreateRoleWithUsersBroadcastsRoleAdd(t *testing.T) {
 		t.Fatalf("falha ao decodificar role: %v", err)
 	}
 
+	// roles_update vem antes, para o cliente já conhecer a role.
+	assertRolesUpdateEvent(t, conn)
 	assertRoleEvent(t, conn, "role_add", firstID, role.ID)
 	assertRoleEvent(t, conn, "role_add", secondID, role.ID)
 

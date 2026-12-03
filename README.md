@@ -311,6 +311,7 @@ Autenticação via o mesmo cookie `Auth` da API REST, validado no handshake.
 | `user_join` | outbound |
 | `avatar_update` | outbound |
 | `role_add`, `role_remove` | outbound |
+| `roles_update` | outbound (a lista de roles mudou; o cliente relê `GET /roles`) |
 | `reaction_update` | outbound |
 | `heartbeat` / `heartbeat_ack` | inbound / outbound |
 | `error` | outbound |

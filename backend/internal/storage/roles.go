@@ -10,13 +10,49 @@ import (
 	"papo/internal/models"
 )
 
-const roleColumns = "id, name, color, permissions, created_at"
+const roleColumns = "id, name, color, permissions, position, show_members_separately, created_at"
 
 const userRoleColumns = "user_id, role_id, assigned_at"
 
 // ErrInitialRoleMemberNotFound indica que um dos usuários de users da
 // criação da role não existe. Nesse caso a role não é criada.
 var ErrInitialRoleMemberNotFound = errors.New("usuário inicial da role não encontrado")
+
+// ErrRolePositionConflict indica que a role não está mais na posição que o
+// cliente informou (outra mudança chegou antes).
+var ErrRolePositionConflict = errors.New("posição da role desatualizada")
+
+// ErrInvalidRolePosition indica que a posição informada está fora do
+// intervalo de 1 até o número de roles.
+var ErrInvalidRolePosition = errors.New("posição de role inválida")
+
+// rolePositionLockKey é a chave do advisory lock que serializa tudo o que
+// muda as posições das roles (criação, exclusão e mudança de posição). Com
+// ele as posições continuam contíguas, de 1 até o número de roles, mesmo com
+// escritas concorrentes; a constraint roles_position_unique é a garantia final.
+const rolePositionLockKey = "papo:role-position"
+
+// RoleUpdate são os campos que PUT /roles/:role_id grava. Name, Color e
+// Permissions substituem os atuais, como o PUT sempre fez.
+// ShowMembersSeparately nil mantém o valor gravado: um cliente que não
+// conhece o campo não o desliga ao editar a role.
+type RoleUpdate struct {
+	Name                  string
+	Color                 *string
+	Permissions           models.RolePermissions
+	ShowMembersSeparately *bool
+}
+
+// lockRolePositions toma o advisory lock das posições de roles até o fim
+// da transação. Deve ser o primeiro comando da transação, antes de qualquer
+// lock de linha, para as transações sempre esperarem na mesma ordem.
+func lockRolePositions(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx,
+		"SELECT pg_advisory_xact_lock(hashtext($1))",
+		rolePositionLockKey,
+	)
+	return err
+}
 
 func scanRole(row rowScanner) (models.Role, error) {
 	var role models.Role
@@ -26,6 +62,8 @@ func scanRole(row rowScanner) (models.Role, error) {
 		&role.Name,
 		&role.Color,
 		&permissions,
+		&role.Position,
+		&role.ShowMembersSeparately,
 		&role.CreatedAt,
 	)
 	if err != nil {
@@ -56,9 +94,10 @@ func scanUserRole(row rowScanner) (models.UserRole, error) {
 	return userRole, nil
 }
 
-// CreateRole cria uma nova role e retorna o registro criado.
+// CreateRole cria uma nova role, fora da lista de membros separada, e
+// retorna o registro criado.
 func CreateRole(ctx context.Context, name string, color *string, permissions models.RolePermissions) (models.Role, error) {
-	role, _, err := CreateRoleWithMembers(ctx, name, color, permissions, nil)
+	role, _, err := CreateRoleWithMembers(ctx, name, color, permissions, false, nil)
 	return role, err
 }
 
@@ -71,7 +110,9 @@ func CreateRole(ctx context.Context, name string, color *string, permissions mod
 // criada só com parte das pessoas. Aqui ou a role nasce com todas, ou não é
 // criada: um usuário inexistente reverte tudo e retorna
 // ErrInitialRoleMemberNotFound.
-func CreateRoleWithMembers(ctx context.Context, name string, color *string, permissions models.RolePermissions, users []string) (models.Role, []string, error) {
+//
+// A role nova fica na última posição (número de roles + 1).
+func CreateRoleWithMembers(ctx context.Context, name string, color *string, permissions models.RolePermissions, showMembersSeparately bool, users []string) (models.Role, []string, error) {
 	permissionJSON, err := json.Marshal(permissions)
 	if err != nil {
 		return models.Role{}, nil, fmt.Errorf("falha ao codificar permissões da role: %w", err)
@@ -83,9 +124,15 @@ func CreateRoleWithMembers(ctx context.Context, name string, color *string, perm
 	}
 	defer tx.Rollback()
 
+	if err := lockRolePositions(ctx, tx); err != nil {
+		return models.Role{}, nil, fmt.Errorf("falha ao criar role: %w", err)
+	}
+
 	row := tx.QueryRowContext(ctx,
-		"INSERT INTO roles (name, color, permissions) VALUES ($1, $2, $3) RETURNING "+roleColumns,
-		name, color, string(permissionJSON),
+		`INSERT INTO roles (name, color, permissions, show_members_separately, position)
+		 VALUES ($1, $2, $3, $4, (SELECT COALESCE(MAX(position), 0) + 1 FROM roles))
+		 RETURNING `+roleColumns,
+		name, color, string(permissionJSON), showMembersSeparately,
 	)
 
 	role, err := scanRole(row)
@@ -143,10 +190,10 @@ func GetRoleByID(ctx context.Context, id string) (models.Role, error) {
 	return role, nil
 }
 
-// ListRoles lista as roles ordenadas por data de criação.
+// ListRoles lista as roles na ordem de exibição (position).
 func ListRoles(ctx context.Context) ([]models.Role, error) {
 	rows, err := GetDB().QueryContext(ctx,
-		"SELECT "+roleColumns+" FROM roles ORDER BY created_at, id",
+		"SELECT "+roleColumns+" FROM roles ORDER BY position",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("falha ao listar roles: %w", err)
@@ -168,20 +215,23 @@ func ListRoles(ctx context.Context) ([]models.Role, error) {
 	return roles, nil
 }
 
-// UpdateRole atualiza o nome, a cor e as permissões da role
-// e retorna o registro atualizado.
-func UpdateRole(ctx context.Context, id string, role models.Role) (models.Role, error) {
-	permissionJSON, err := json.Marshal(role.Permissions)
+// UpdateRole grava os campos de update na role (veja RoleUpdate) e retorna
+// o registro atualizado. A posição não muda aqui: só ChangeRolePosition a
+// altera.
+func UpdateRole(ctx context.Context, id string, update RoleUpdate) (models.Role, error) {
+	permissionJSON, err := json.Marshal(update.Permissions)
 	if err != nil {
 		return models.Role{}, fmt.Errorf("falha ao codificar permissões da role: %w", err)
 	}
 
+	// $5 nulo (campo ausente) mantém show_members_separately.
 	row := GetDB().QueryRowContext(ctx,
 		`UPDATE roles
-		 SET name = $2, color = $3, permissions = $4
+		 SET name = $2, color = $3, permissions = $4,
+		     show_members_separately = COALESCE($5, show_members_separately)
 		 WHERE id = $1
 		 RETURNING `+roleColumns,
-		id, role.Name, role.Color, string(permissionJSON),
+		id, update.Name, update.Color, string(permissionJSON), update.ShowMembersSeparately,
 	)
 
 	updated, err := scanRole(row)
@@ -195,12 +245,18 @@ func UpdateRole(ctx context.Context, id string, role models.Role) (models.Role, 
 // DeleteRole deleta uma role por id e remove sua entrada das permissões
 // de todos os canais, de maneira atômica
 // na table user_roles isso já ocorre no cascade.
+// As roles abaixo da excluída sobem uma posição, para as posições
+// continuarem contíguas.
 func DeleteRole(ctx context.Context, id string) error {
 	tx, err := GetDB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("falha ao excluir role: %w", err)
 	}
 	defer tx.Rollback()
+
+	if err := lockRolePositions(ctx, tx); err != nil {
+		return fmt.Errorf("falha ao excluir role: %w", err)
+	}
 
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE channels SET permissions = permissions - $1 WHERE permissions ? $1",
@@ -209,16 +265,23 @@ func DeleteRole(ctx context.Context, id string) error {
 		return fmt.Errorf("falha ao excluir role: %w", err)
 	}
 
-	result, err := tx.ExecContext(ctx,
-		"DELETE FROM roles WHERE id = $1",
+	var deletedPosition int
+	err = tx.QueryRowContext(ctx,
+		"DELETE FROM roles WHERE id = $1 RETURNING position",
 		id,
-	)
+	).Scan(&deletedPosition)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("falha ao excluir role: %w", err)
 	}
 
-	if n, _ := result.RowsAffected(); n == 0 {
-		return ErrNotFound
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE roles SET position = position - 1 WHERE position > $1",
+		deletedPosition,
+	); err != nil {
+		return fmt.Errorf("falha ao excluir role: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -226,6 +289,82 @@ func DeleteRole(ctx context.Context, id string) error {
 	}
 
 	return nil
+}
+
+// ChangeRolePosition move a role de oldPosition para newPosition e desloca
+// as roles entre as duas posições, mantendo as posições contíguas (de 1 até
+// o número de roles). Mudar a posição só muda a ordem de exibição; nenhuma
+// permissão depende dela.
+//
+// oldPosition é a posição que o cliente viu: se a role já não está nela,
+// outra mudança chegou antes e nada é alterado (ErrRolePositionConflict).
+// Retorna ErrNotFound quando a role não existe e ErrInvalidRolePosition
+// quando newPosition está fora do intervalo.
+func ChangeRolePosition(ctx context.Context, id string, oldPosition, newPosition int) (models.Role, error) {
+	tx, err := GetDB().BeginTx(ctx, nil)
+	if err != nil {
+		return models.Role{}, fmt.Errorf("falha ao mudar posição da role: %w", err)
+	}
+	defer tx.Rollback()
+
+	// O advisory lock serializa as mudanças de posição; nenhum lock de linha
+	// é necessário para ler a posição atual.
+	if err := lockRolePositions(ctx, tx); err != nil {
+		return models.Role{}, fmt.Errorf("falha ao mudar posição da role: %w", err)
+	}
+
+	var current int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT position FROM roles WHERE id = $1",
+		id,
+	).Scan(&current); err != nil {
+		return models.Role{}, mapStorageError(err)
+	}
+	if current != oldPosition {
+		return models.Role{}, ErrRolePositionConflict
+	}
+
+	var count int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM roles").Scan(&count); err != nil {
+		return models.Role{}, fmt.Errorf("falha ao mudar posição da role: %w", err)
+	}
+	if newPosition < 1 || newPosition > count {
+		return models.Role{}, ErrInvalidRolePosition
+	}
+
+	// Desloca as roles entre a posição atual e a nova para abrir espaço; a
+	// role movida divide uma posição com uma vizinha até o UPDATE seguinte
+	// (roles_position_unique é conferida no commit).
+	if newPosition > oldPosition {
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE roles SET position = position - 1 WHERE position > $1 AND position <= $2",
+			oldPosition, newPosition,
+		); err != nil {
+			return models.Role{}, fmt.Errorf("falha ao mudar posição da role: %w", err)
+		}
+	} else if newPosition < oldPosition {
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE roles SET position = position + 1 WHERE position >= $1 AND position < $2",
+			newPosition, oldPosition,
+		); err != nil {
+			return models.Role{}, fmt.Errorf("falha ao mudar posição da role: %w", err)
+		}
+	}
+
+	row := tx.QueryRowContext(ctx,
+		"UPDATE roles SET position = $2 WHERE id = $1 RETURNING "+roleColumns,
+		id, newPosition,
+	)
+	role, err := scanRole(row)
+	if err != nil {
+		return models.Role{}, mapStorageError(err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return models.Role{}, fmt.Errorf("falha ao mudar posição da role: %w", err)
+	}
+
+	return role, nil
 }
 
 // AssignUserRole atribui uma role a um usuário e retorna o registro criado.
@@ -276,14 +415,15 @@ func RemoveUserRole(ctx context.Context, userID, roleID string) error {
 	return nil
 }
 
-// GetRolesByUser retorna as roles atribuídas a um usuário.
+// GetRolesByUser retorna as roles atribuídas a um usuário, na ordem de
+// exibição (position).
 func GetRolesByUser(ctx context.Context, userID string) ([]models.Role, error) {
 	rows, err := GetDB().QueryContext(ctx,
 		`SELECT r.`+roleColumns+`
 		 FROM roles r
 		 JOIN user_roles ur ON ur.role_id = r.id
 		 WHERE ur.user_id = $1
-		 ORDER BY r.created_at, r.id`,
+		 ORDER BY r.position`,
 		userID,
 	)
 	if err != nil {
@@ -307,14 +447,14 @@ func GetRolesByUser(ctx context.Context, userID string) ([]models.Role, error) {
 }
 
 // GetRoleSummariesByUser retorna as roles atribuídas a um usuário
-// (id, nome e cor), na ordem de criação.
+// (id, nome e cor), na ordem de exibição (position).
 func GetRoleSummariesByUser(ctx context.Context, userID string) ([]models.RoleSummary, error) {
 	rows, err := GetDB().QueryContext(ctx,
 		`SELECT r.id, r.name, r.color
 		 FROM roles r
 		 JOIN user_roles ur ON ur.role_id = r.id
 		 WHERE ur.user_id = $1
-		 ORDER BY r.created_at, r.id`,
+		 ORDER BY r.position`,
 		userID,
 	)
 	if err != nil {
@@ -338,7 +478,8 @@ func GetRoleSummariesByUser(ctx context.Context, userID string) ([]models.RoleSu
 }
 
 // GetRoleSummariesByUsers retorna as roles atribuídas a cada um dos usuários
-// informados (id, nome e cor), agrupadas por user_id. Todos os ids informados
+// informados (id, nome e cor), agrupadas por user_id e na ordem de exibição
+// (position). Todos os ids informados
 // aparecem no mapa (usuários sem roles recebem fatia vazia).
 func GetRoleSummariesByUsers(ctx context.Context, userIDs []string) (map[string][]models.RoleSummary, error) {
 	rolesByUser := make(map[string][]models.RoleSummary, len(userIDs))
@@ -354,7 +495,7 @@ func GetRoleSummariesByUsers(ctx context.Context, userIDs []string) (map[string]
 		 FROM user_roles ur
 		 JOIN roles r ON r.id = ur.role_id
 		 WHERE ur.user_id = ANY($1)
-		 ORDER BY ur.user_id, r.created_at, r.id`,
+		 ORDER BY ur.user_id, r.position`,
 		userIDs,
 	)
 	if err != nil {

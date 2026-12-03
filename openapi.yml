@@ -1206,6 +1206,10 @@ paths:
     get:
       tags: [Roles]
       summary: Lista roles
+      description: >
+        As roles vêm na ordem de exibição (`position` crescente, de 1 até o
+        número de roles). Clientes conectados recebem `roles_update` quando
+        esta lista muda.
       responses:
         '200':
           description: Lista de roles
@@ -1225,7 +1229,10 @@ paths:
     post:
       tags: [Roles]
       summary: Cria role
-      description: "Permission Check: `manage_roles`"
+      description: >
+        Permission Check: `manage_roles`. A role nova fica na última posição.
+        Depois da criação os clientes conectados recebem `roles_update` e, em
+        seguida, um `role_add` por pessoa de `users`.
       requestBody:
         required: true
         content:
@@ -1268,7 +1275,12 @@ paths:
     put:
       tags: [Roles]
       summary: Atualiza role
-      description: "Permission Check: `manage_roles`"
+      description: >
+        Permission Check: `manage_roles`. `name`, `color` e `permissions`
+        substituem os valores atuais; `show_members_separately` ausente mantém
+        o valor gravado. A posição só muda por
+        `PUT /roles/{role_id}/change_position`. Depois da mudança os clientes
+        conectados recebem `roles_update`.
       parameters:
         - $ref: '#/components/parameters/RoleId'
       requestBody:
@@ -1307,7 +1319,11 @@ paths:
     delete:
       tags: [Roles]
       summary: Exclui role
-      description: "Permission Check: `manage_roles`"
+      description: >
+        Permission Check: `manage_roles`. Remove também as atribuições da role
+        (sem `role_remove`) e as entradas dela nas permissões dos canais; as
+        roles abaixo sobem uma posição. Depois da exclusão os clientes
+        conectados recebem `roles_update`.
       parameters:
         - $ref: '#/components/parameters/RoleId'
       responses:
@@ -1319,6 +1335,53 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /roles/{role_id}/change_position:
+    put:
+      tags: [Roles]
+      summary: Altera a posição da role
+      description: >
+        Permission Check: `manage_roles`. Move a role de `old_position` para
+        `new_position` e desloca as roles entre as duas; as posições continuam
+        contíguas, de 1 até o número de roles. A posição é só a ordem de
+        exibição (grupos separados da lista de membros, cor do nome): não muda
+        permissões, quem pode atribuir roles nem quem pode moderar quem.
+        Depois da mudança os clientes conectados recebem `roles_update`.
+      parameters:
+        - $ref: '#/components/parameters/RoleId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeRolePositionRequest'
+      responses:
+        '200':
+          description: Posição atualizada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Role'
+        '400':
+          description: Posição ausente ou fora do intervalo (1 até o número de roles)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A role não está mais em old_position (problem type `role-position-conflict`); nada muda
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -2778,6 +2841,7 @@ paths:
         | `emoji_created`  | outbound  | `{ type: "emoji_created", emoji: { id, name, format, created_by, created_at } }` (distribuído a todos os clientes conectados após `POST /emojis` ser concluído; `emoji` tem os mesmos campos de `Emoji` em `GET /emojis`, exceto `image_blob`: a imagem não trafega no websocket e é buscada por `GET /emojis`; um evento por emoji criado, nenhum quando a criação falha) |
         | `role_add`       | outbound  | `{ type: "role_add", user_id, role_id }` (role atribuída ao usuário)                     |
         | `role_remove`    | outbound  | `{ type: "role_remove", user_id, role_id }` (role removida do usuário)                   |
+        | `roles_update`   | outbound  | `{ type: "roles_update" }` (distribuído a todos os clientes conectados depois que uma role é criada, editada, excluída ou muda de posição; não leva a role: o cliente relê `GET /roles`. Na criação com `users`, vem antes dos `role_add`. Excluir uma role não gera `role_remove`: as atribuições a roles que não estão mais em `GET /roles` deixam de valer. Nenhum evento quando a mudança falha) |
         | `dm_update`      | unicast   | `{ type: "dm_update", dm: DirectConversation }` (estado por usuário; usado para inserir/atualizar a DM na rail) |
         | `presence_update`| outbound  | `{ type: "presence_update", user_id, status, status_message, typing, nickname }` (status: online/offline/away/busy) |
         | `presence_sync`  | unicast   | `{ type: "presence_sync", members: (user_id, status, status_message, user_voice: channel_id[])[] }` (status: online/offline/away/busy; user_voice lista os canais de voz atuais; enviado na conexão; sem nickname) |
@@ -4629,13 +4693,30 @@ components:
           example: '#FF0000'
         permissions:
           $ref: '#/components/schemas/RolePermissions'
+        position:
+          type: integer
+          minimum: 1
+          description: >
+            Ordem de exibição, contígua de 1 até o número de roles; 1 é a
+            primeira (a mais alta). Ordena os grupos separados da lista de
+            membros e decide qual role colore o nome (a primeira com cor).
+            Não é hierarquia de permissões.
+        show_members_separately:
+          type: boolean
+          description: >
+            Os membros da role aparecem num grupo próprio na lista de membros
+            ("Mostrar membros separadamente"); quem tem várias dessas roles
+            aparece na de menor position. Só exibição: não afeta permissões.
         created_at:
           type: string
           format: date-time
 
     RoleSummary:
       type: object
-      description: Visão reduzida de role exposta nas respostas de usuário (whoami, profile, listagem de usuários)
+      description: >
+        Visão reduzida de role exposta nas respostas de usuário (whoami,
+        profile, listagem de usuários). As listas de RoleSummary vêm na ordem
+        de exibição (position da role).
       properties:
         id:
           type: string
@@ -4677,6 +4758,9 @@ components:
           type: string
         permissions:
           $ref: '#/components/schemas/RolePermissions'
+        show_members_separately:
+          type: boolean
+          default: false
         users:
           type: array
           items:
@@ -4698,6 +4782,19 @@ components:
           type: string
         permissions:
           $ref: '#/components/schemas/RolePermissions'
+        show_members_separately:
+          type: boolean
+          description: Opcional. Ausente mantém o valor gravado.
+
+    ChangeRolePositionRequest:
+      type: object
+      required: [old_position, new_position]
+      properties:
+        old_position:
+          type: integer
+          description: A posição em que o cliente viu a role; outra posição responde 409.
+        new_position:
+          type: integer
 
     UserRole:
       type: object

@@ -43,6 +43,7 @@ const (
 	ActionRoleCreate               = "role.create"
 	ActionRoleUpdate               = "role.update"
 	ActionRoleDelete               = "role.delete"
+	ActionRoleMovePosition         = "role.move_position"
 	ActionUserRoleAssign           = "user_role.assign"
 	ActionUserRoleRemove           = "user_role.remove"
 	ActionEmojiCreate              = "emoji.create"
