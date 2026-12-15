@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -352,7 +353,7 @@ func TestCreateUser(t *testing.T) {
 	if settings.Version != models.CurrentVersion {
 		t.Errorf("esperava settings.version = %d, obtive %d", models.CurrentVersion, settings.Version)
 	}
-	if settings.Config != models.DefaultUserConfig() {
+	if !reflect.DeepEqual(settings.Config, models.DefaultUserConfig()) {
 		t.Errorf("esperava settings.config padrão, obtive %+v", settings.Config)
 	}
 	if settings.UpdatedAt.IsZero() {
@@ -2325,7 +2326,7 @@ func TestGetUserSettings(t *testing.T) {
 	if settings.Version != models.CurrentVersion {
 		t.Errorf("esperava version %d, obtive %d", models.CurrentVersion, settings.Version)
 	}
-	if settings.Config != models.DefaultUserConfig() {
+	if !reflect.DeepEqual(settings.Config, models.DefaultUserConfig()) {
 		t.Errorf("esperava config Padrão, obtive %+v", settings.Config)
 	}
 	if settings.UpdatedAt.IsZero() {
@@ -2340,7 +2341,8 @@ func TestGetUserSettings(t *testing.T) {
 func TestUpsertUserSettings(t *testing.T) {
 	user := newTestUser(t)
 	config := models.UserConfig{
-		Theme: "dark",
+		NotifyReply: new(true),
+		Theme:       "dark",
 		Notifications: models.Notifications{
 			Enabled:        true,
 			MessagePreview: true,
@@ -2363,7 +2365,7 @@ func TestUpsertUserSettings(t *testing.T) {
 	if updated.UserID != user.ID {
 		t.Errorf("esperava user_id %s, obtive %s", user.ID, updated.UserID)
 	}
-	if updated.Config != config {
+	if !reflect.DeepEqual(updated.Config, config) {
 		t.Errorf("config não confere:\n got  %+v\n want %+v", updated.Config, config)
 	}
 	if updated.UpdatedAt.IsZero() {
@@ -2375,7 +2377,7 @@ func TestUpsertUserSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetUserSettings retornou erro: %v", err)
 	}
-	if stored.Config != config {
+	if !reflect.DeepEqual(stored.Config, config) {
 		t.Errorf("config persistido não confere:\n got  %+v\n want %+v", stored.Config, config)
 	}
 
@@ -2388,8 +2390,32 @@ func TestUpsertUserSettings(t *testing.T) {
 	if created.UserID != newUser.ID {
 		t.Errorf("esperava user_id %s, obtive %s", newUser.ID, created.UserID)
 	}
-	if created.Config != config {
+	if !reflect.DeepEqual(created.Config, config) {
 		t.Errorf("config criado não confere:\n got  %+v\n want %+v", created.Config, config)
+	}
+}
+
+// O padrão continua ligado para quem já tinha uma conta antes de notifyReply.
+func TestNotifyReplyLegacySettings(t *testing.T) {
+	user := newTestUser(t)
+	_ = newTestServer(t, nil)
+	channel := newTestChannel(t)
+	_, err := GetDB().ExecContext(testCtx(),
+		"UPDATE user_settings SET version = 1, config = config - 'notifyReply' WHERE user_id = $1", user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := GetUserSettings(testCtx(), user.ID)
+	if err != nil || settings.Config.NotifyReply == nil || !*settings.Config.NotifyReply {
+		t.Fatalf("esperava notifyReply=true na conta antiga, erro: %v", err)
+	}
+	target, err := CreateMessage(testCtx(), channel.ID, user.ID, "alvo", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := CreateMessage(testCtx(), channel.ID, user.ID, "resposta", target.ID, nil)
+	if err != nil || !reply.NotifyReply {
+		t.Fatalf("esperava notify_reply=true na resposta, erro: %v", err)
 	}
 }
 
@@ -4039,7 +4065,7 @@ func TestTouchLastReadMessage(t *testing.T) {
 	}
 
 	// primeiro touch cria a linha com a mensagem mais nova
-	if err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m3); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m3); err != nil {
 		t.Fatalf("TouchLastReadMessage retornou erro: %v", err)
 	}
 	state, err := GetLastReadMessage(testCtx(), reader.ID, channel.ID)
@@ -4054,7 +4080,7 @@ func TestTouchLastReadMessage(t *testing.T) {
 	}
 
 	// mensagem mais antiga não regride o último read
-	if err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m1); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m1); err != nil {
 		t.Fatalf("TouchLastReadMessage (mais antiga) retornou erro: %v", err)
 	}
 	state, err = GetLastReadMessage(testCtx(), reader.ID, channel.ID)
@@ -4066,7 +4092,7 @@ func TestTouchLastReadMessage(t *testing.T) {
 	}
 
 	// mesma mensagem de novo: sem mudança
-	if err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m3); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m3); err != nil {
 		t.Fatalf("TouchLastReadMessage (repetida) retornou erro: %v", err)
 	}
 	state, err = GetLastReadMessage(testCtx(), reader.ID, channel.ID)
@@ -4081,7 +4107,7 @@ func TestTouchLastReadMessage(t *testing.T) {
 	if err := DeleteMessage(testCtx(), m3.ID); err != nil {
 		t.Fatalf("DeleteMessage retornou erro: %v", err)
 	}
-	if err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m2); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m2); err != nil {
 		t.Fatalf("TouchLastReadMessage (armazenada excluída) retornou erro: %v", err)
 	}
 	state, err = GetLastReadMessage(testCtx(), reader.ID, channel.ID)
@@ -4420,7 +4446,7 @@ func TestListChannelSummariesLastRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateMessage retornou erro: %v", err)
 	}
-	if err := TouchLastReadMessage(testCtx(), author.ID, channel.ID, message); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), author.ID, channel.ID, message); err != nil {
 		t.Fatalf("TouchLastReadMessage retornou erro: %v", err)
 	}
 

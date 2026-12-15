@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -498,6 +499,62 @@ func TestDispatchMessageNotificationsReplyTo(t *testing.T) {
 	}
 }
 
+// notify_reply=false desliga só a notificação pela resposta. Menções e DMs
+// continuam gerando notificações, e all continua gerando o evento efêmero.
+func TestDispatchMessageNotificationsQuietReply(t *testing.T) {
+	cleanServers(testCtx())
+	owner := notificationTestUser(t)
+	other := notificationTestUser(t)
+	channel := notificationTestChannel(t, owner.ID)
+	dm, _, err := OpenDirectConversation(testCtx(), owner.ID, other.ID)
+	if err != nil {
+		t.Fatalf("falha ao abrir DM: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name, channelID, content, setting string
+		deliver, persist                  bool
+	}{
+		{"sem menção", channel.ID, "resposta", "only_mentions", false, false},
+		{"menção direta", channel.ID, "olá @mention(<@" + other.ID + ">)", "only_mentions", true, true},
+		{"menção a todos", channel.ID, "olá @everyone", "only_mentions", true, true},
+		{"todas as mensagens", channel.ID, "resposta", "all", true, false},
+		{"DM", dm.ID, "resposta", "only_mentions", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := UpdateChannelUserSetting(testCtx(), other.ID, tc.channelID, other.ID, tc.setting); err != nil {
+				t.Fatalf("falha ao configurar notificações: %v", err)
+			}
+			target, err := storage.CreateMessage(testCtx(), tc.channelID, other.ID, "mensagem alvo", "", nil)
+			if err != nil {
+				t.Fatalf("falha ao criar mensagem alvo: %v", err)
+			}
+			reply, err := CreateMessageWithOptions(testCtx(), tc.channelID, owner.ID, tc.content, target.ID, new(false), nil, nil)
+			if err != nil {
+				t.Fatalf("falha ao criar resposta: %v", err)
+			}
+
+			deliveries := dispatchMessageNotifications(t, "req-1", reply.Message)
+			delivered := slices.ContainsFunc(deliveries, func(d NotificationDelivery) bool {
+				return d.UserID == other.ID
+			})
+			if delivered != tc.deliver {
+				t.Errorf("entrega ao autor: obtive %v, esperava %v", delivered, tc.deliver)
+			}
+			list, err := ListUserNotifications(testCtx(), other.ID, other.ID, nil, "")
+			if err != nil {
+				t.Fatalf("falha ao listar notificações: %v", err)
+			}
+			persisted := slices.ContainsFunc(list.Notifications, func(n models.NotificationSummary) bool {
+				return n.MessageID == reply.ID
+			})
+			if persisted != tc.persist {
+				t.Errorf("notificação persistida: obtive %v, esperava %v", persisted, tc.persist)
+			}
+		})
+	}
+}
+
 // TestDispatchMessageNotificationsEveryone garante que @everyone enviado pelo
 // dono do servidor (permissão everyone_message implícita) gera entrega para
 // os demais usuários do canal, nunca para o autor.
@@ -776,7 +833,7 @@ func TestMarkChannelReadOk(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	third := notificationTestMessage(t, channel.ID, owner.ID, owner.ID, "terceira")
 
-	if err := MarkChannelRead(testCtx(), owner.ID, channel.ID, second.ID); err != nil {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channel.ID, second.ID); err != nil {
 		t.Fatalf("MarkChannelRead retornou erro: %v", err)
 	}
 
@@ -815,10 +872,10 @@ func TestMarkChannelReadDoesNotRegress(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	second := notificationTestMessage(t, channel.ID, owner.ID, owner.ID, "segunda")
 
-	if err := MarkChannelRead(testCtx(), owner.ID, channel.ID, second.ID); err != nil {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channel.ID, second.ID); err != nil {
 		t.Fatalf("MarkChannelRead retornou erro: %v", err)
 	}
-	if err := MarkChannelRead(testCtx(), owner.ID, channel.ID, first.ID); err != nil {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channel.ID, first.ID); err != nil {
 		t.Fatalf("MarkChannelRead (antigo) retornou erro: %v", err)
 	}
 
@@ -850,7 +907,7 @@ func TestMarkChannelReadPermissionDenied(t *testing.T) {
 	outsider := notificationTestUser(t)
 	message := notificationTestMessage(t, channel.ID, owner.ID, owner.ID, "restrito")
 
-	if err := MarkChannelRead(testCtx(), outsider.ID, channel.ID, message.ID); !errors.Is(err, ErrPermissionDenied) {
+	if _, err := MarkChannelRead(testCtx(), outsider.ID, channel.ID, message.ID); !errors.Is(err, ErrPermissionDenied) {
 		t.Errorf("esperava ErrPermissionDenied, obtive %v", err)
 	}
 }
@@ -869,17 +926,17 @@ func TestMarkChannelReadWrongChannel(t *testing.T) {
 
 	messageB := notificationTestMessage(t, channelB.ID, owner.ID, owner.ID, "no canal B")
 
-	if err := MarkChannelRead(testCtx(), owner.ID, channelA.ID, messageB.ID); !errors.Is(err, ErrMessageNotFound) {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channelA.ID, messageB.ID); !errors.Is(err, ErrMessageNotFound) {
 		t.Errorf("esperava ErrMessageNotFound, obtive %v", err)
 	}
 
 	// canal inexistente
-	if err := MarkChannelRead(testCtx(), owner.ID, "00000000-0000-0000-0000-000000000000", messageB.ID); !errors.Is(err, ErrChannelNotFound) {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, "00000000-0000-0000-0000-000000000000", messageB.ID); !errors.Is(err, ErrChannelNotFound) {
 		t.Errorf("esperava ErrChannelNotFound, obtive %v", err)
 	}
 
 	// message_id vazio
-	if err := MarkChannelRead(testCtx(), owner.ID, channelA.ID, ""); !errors.Is(err, ErrInvalidInput) {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channelA.ID, ""); !errors.Is(err, ErrInvalidInput) {
 		t.Errorf("esperava ErrInvalidInput, obtive %v", err)
 	}
 }

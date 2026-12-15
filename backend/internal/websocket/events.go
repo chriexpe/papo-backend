@@ -29,9 +29,11 @@ const (
 	EventTypeUserJoin            EventType = "user_join"
 	EventTypeReactUpdate         EventType = "react_update"
 	EventTypeNewNotification     EventType = "new_notification"
+	EventTypeReadState           EventType = "read_state"
 	EventTypeRoleAdd             EventType = "role_add"
 	EventTypeRoleRemove          EventType = "role_remove"
 	EventTypeDMUpdate            EventType = "dm_update"
+	EventTypeUserSettingsUpdate  EventType = "user_settings_update"
 	EventTypeEmojiCreated        EventType = "emoji_created"
 	// Eventos de voz (canais type "voice" + SFU). Inbound: client → server.
 	// Outbound: voice_joined, voice_answer, voice_ice_candidate,
@@ -191,6 +193,7 @@ type MessageOutbound struct {
 	Content        string                     `json:"content"`
 	CreatedAt      time.Time                  `json:"created_at"`
 	ReplyTo        *string                    `json:"reply_to"`
+	NotifyReply    bool                       `json:"notify_reply"`
 	Attachments    []models.MessageAttachment `json:"attachments,omitempty"`
 }
 
@@ -363,6 +366,13 @@ type EmojiSummary struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// UserSettingsUpdateOutbound sincroniza as configurações apenas entre as
+// conexões do próprio usuário.
+type UserSettingsUpdateOutbound struct {
+	Type     EventType           `json:"type"`
+	Settings models.UserSettings `json:"settings"`
+}
+
 // DMUpdateOutbound atualiza a representação de uma conversa direta para o
 // usuário alvo. É enviado em unicast porque last_read/unread são por usuário.
 type DMUpdateOutbound struct {
@@ -400,4 +410,10 @@ type NewNotificationOutbound struct {
 	UserID         string    `json:"user_id"`
 	MessageID      string    `json:"message_id"`
 	MessageContent string    `json:"message_content"`
+}
+
+// ReadStateOutbound leva os avanços de leitura só às conexões de quem leu.
+type ReadStateOutbound struct {
+	Type  EventType          `json:"type"`
+	Reads []models.ReadState `json:"reads"`
 }
