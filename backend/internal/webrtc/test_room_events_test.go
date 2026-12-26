@@ -269,6 +269,10 @@ func TestDisconnectDoesNotWaitForTheDatabase(t *testing.T) {
 // antes dele.
 func TestSignalingWaitsForVoiceJoined(t *testing.T) {
 	m, room, log := eventRoom(t)
+	// Sem permissão, "early" sairia da sala logo depois do voice_joined.
+	m.signaler.VoiceAudience = func(string) (map[string]bool, error) {
+		return map[string]bool{"u": true, "early": true}, nil
+	}
 	release := stallAudience(t, m, room)
 	room.setMuted("u", false) // prende a fila
 	if err := m.Join("ch", "early", "early-conn", ReceiveSlotsRequest{}); err != nil {
@@ -288,7 +292,11 @@ func TestSignalingWaitsForVoiceJoined(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	release()
-	<-answered
+	select {
+	case <-answered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("o offer não foi respondido depois do voice_joined")
+	}
 	settle(t, room)
 	events := log.take()
 	joined := slices.IndexFunc(events, func(event any) bool { _, ok := event.(VoiceJoined); return ok })
